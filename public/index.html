@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skraldespande – driftskort</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#f3f5f2;--panel:#fff;--ink:#17261f;--mute:#5d6b63;--line:#d9dfda;--ok:#2f7d5b;--warn:#e07a00;--full:#c8321f;--off:#8a948e}
+@media (prefers-color-scheme:dark){:root{--bg:#121a16;--panel:#1a251f;--ink:#e8efe9;--mute:#9aa8a0;--line:#2c3a32;--ok:#4fb88a;--warn:#f0a030;--full:#ff6a55;--off:#6f7b74}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);display:grid;grid-template-columns:340px 1fr;grid-template-rows:auto 1fr}
+header{grid-column:1/-1;display:flex;align-items:center;gap:16px;padding:12px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0;flex:1}
+.stat{color:var(--mute)}.stat b{color:var(--ink);font-size:20px;margin-right:4px}
+button{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:6px 12px;border-radius:6px;cursor:pointer}
+button:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+button.primary{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+aside{overflow:auto;background:var(--panel);border-right:1px solid var(--line)}
+aside h2{font-size:14px;margin:0;padding:14px 16px 8px;color:var(--mute);font-weight:600}
+.item{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:12px 16px;background:none}
+.item:hover{background:var(--bg)}
+.item .row{display:flex;justify-content:space-between;gap:8px}
+.bar{height:6px;background:var(--line);border-radius:3px;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%}
+.empty{padding:16px;color:var(--mute)}
+#map{height:100%;min-height:300px}
+.pin{width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}
+.pin.full{animation:pulse 1.2s infinite}
+@keyframes pulse{50%{transform:rotate(-45deg) scale(1.25)}}
+@media (prefers-reduced-motion:reduce){.pin.full{animation:none}}
+#alert{position:fixed;top:70px;left:50%;transform:translateX(-50%);z-index:1000;display:none;background:var(--full);color:#fff;padding:14px 18px;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.35);max-width:90vw}
+#alert.show{display:flex;gap:14px;align-items:center}
+#alert button{background:#fff;color:var(--full);border:0}
+@media (max-width:760px){body{grid-template-columns:1fr;grid-template-rows:auto 40vh 1fr}aside{order:3;border-right:0}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Skraldespande – driftskort</h1>
+  <span class="stat"><b id="nFull">0</b>skal tømmes</span>
+  <span class="stat"><b id="nAll">0</b>i alt</span>
+  <button id="snd" aria-pressed="false">Lyd fra</button>
+</header>
+<aside><h2>Skal tømmes nu</h2><div id="list"></div><div id="unplaced"></div></aside>
+<div id="map"></div>
+<div id="alert" role="alert"><span id="alertTxt"></span><button id="alertBtn">Vis på kort</button></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+let placing = null;
+const map = L.map('map').setView([55.3995, 10.386], 15);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(map);
+const bins = {}, markers = {};
+let sound = false, ctx;
+
+const status = b => b.full ? 'full' : b.fill >= 60 ? 'warn' : 'ok';
+const color = s => `var(--${s})`;
+const label = {full: 'Fuld', warn: 'Næsten fuld', ok: 'Ikke fuld'};
+const ago = t => { if (!t) return 'aldrig'; const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'lige nu' : m < 60 ? m + ' min siden' : Math.round(m / 60) + ' t siden'; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function draw(b) {
+  bins[b.id] = b; if (b.lat == null) return; const s = status(b);
+  const icon = L.divIcon({className: '', iconSize: [26, 26], iconAnchor: [13, 26],
+    html: `<div class="pin ${s}" style="background:${s === 'full' ? '#c8321f' : s === 'warn' ? '#e07a00' : s === 'ok' ? '#2f7d5b' : '#8a948e'}"></div>`});
+  const pop = `<b>${esc(b.name)}</b> (${esc(b.id)})<br>${label[s]} – ${b.fill}%<br>Sidst set: ${ago(b.lastSeen)}` +
+    `<br><div style="margin-top:8px;display:flex;gap:6px">` + (b.full ? `<button class="primary" onclick="emptied('${esc(b.id)}')">Markér som tømt</button>` : '') + `<button onclick="place('${esc(b.id)}')">Flyt</button></div>`;
+  if (markers[b.id]) { markers[b.id].setIcon(icon).setPopupContent(pop); }
+  else markers[b.id] = L.marker([b.lat, b.lng], {icon, title: b.name}).bindPopup(pop).addTo(map);
+}
+
+function render() {
+  const all = Object.values(bins), full = all.filter(b => b.full).sort((a, b) => a.fullSince - b.fullSince);
+  document.getElementById('nFull').textContent = full.length;
+  document.getElementById('nAll').textContent = all.length;
+  const unplaced = all.filter(b => b.lat == null);
+  document.getElementById('unplaced').innerHTML = unplaced.length ? '<h2>Mangler placering</h2>' + unplaced.map(b => `
+    <button class="item" data-place="${esc(b.id)}"><div class="row"><b>${esc(b.name)}</b><span>${b.full ? 'Fuld' : ''}</span></div>
+    <div class="stat">Klik, og vælg derefter placering på kortet</div></button>`).join('') : '';
+  document.getElementById('list').innerHTML = full.length ? full.map(b => `
+    <button class="item" data-id="${esc(b.id)}"><div class="row"><b>${esc(b.name)}</b><span>${b.fill}%</span></div>
+    <div class="stat">Fuld ${ago(b.fullSince)}</div>
+    <div class="bar"><i style="width:${b.fill}%;background:var(--full)"></i></div></button>`).join('')
+    : '<div class="empty">Alle skraldespande har plads.</div>';
+}
+
+function focusBin(id) { const b = bins[id]; map.setView([b.lat, b.lng], 17); markers[id].openPopup(); }
+document.querySelector('aside').onclick = e => {
+  const i = e.target.closest('.item'); if (!i) return;
+  if (i.dataset.place) place(i.dataset.place); else focusBin(i.dataset.id);
+};
+function place(id) {
+  placing = id; map.closePopup(); document.getElementById('map').style.cursor = 'crosshair';
+  document.getElementById('alertTxt').textContent = 'Klik på kortet, hvor ' + bins[id].name + ' står';
+  document.getElementById('alertBtn').textContent = 'Annullér';
+  document.getElementById('alertBtn').onclick = stopPlacing; document.getElementById('alert').classList.add('show');
+}
+function stopPlacing() { placing = null; document.getElementById('map').style.cursor = ''; document.getElementById('alert').classList.remove('show'); document.getElementById('alertBtn').textContent = 'Vis på kort'; }
+map.on('click', async e => {
+  if (!placing) return; const id = placing; stopPlacing();
+  await api('/api/bins', {method: 'POST', body: JSON.stringify({id, lat: e.latlng.lat, lng: e.latlng.lng})});
+  refresh(false);
+});
+
+async function api(url, opts = {}) {        // beder om adgangskode, hvis serveren kræver den
+  const go = () => fetch(url, {...opts, headers: {'Content-Type': 'application/json', 'X-Admin': sessionStorage.getItem('pw') || ''}});
+  let r = await go();
+  if (r.status === 401) { sessionStorage.setItem('pw', prompt('Adgangskode til driftskortet:') || ''); r = await go(); }
+  return r;
+}
+async function emptied(id) {
+  await api('/api/bins/' + encodeURIComponent(id) + '/emptied', {method: 'POST'});
+  refresh(false);
+}
+
+function beep() {
+  if (!sound) return; ctx = ctx || new AudioContext();
+  const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination);
+  o.frequency.value = 880; g.gain.setValueAtTime(.2, ctx.currentTime); g.gain.exponentialRampToValueAtTime(.001, ctx.currentTime + .8);
+  o.start(); o.stop(ctx.currentTime + .8);
+}
+document.getElementById('snd').onclick = e => {
+  sound = !sound; e.target.textContent = sound ? 'Lyd til' : 'Lyd fra'; e.target.setAttribute('aria-pressed', sound); if (sound) beep();
+};
+
+function popup(b) {
+  document.getElementById('alertTxt').textContent = `${b.name} er fuld og skal tømmes` + (b.lat == null ? ' (mangler placering)' : '');
+  document.getElementById('alert').classList.add('show');
+  document.getElementById('alertBtn').textContent = 'Vis på kort';
+  document.getElementById('alertBtn').onclick = () => { document.getElementById('alert').classList.remove('show'); if (b.lat != null) focusBin(b.id); };
+  setTimeout(() => document.getElementById('alert').classList.remove('show'), 30000);
+  document.title = '🔴 ' + b.name + ' er fuld'; beep();
+}
+
+async function refresh(first) {              // henter status hvert 10. sekund (Netlify har ingen live-forbindelse)
+  const r = await api('/api/bins'); if (!r.ok) return;
+  (await r.json()).forEach(b => { const was = bins[b.id]; draw(b); if (!first && b.full && !(was && was.full)) popup(b); });
+  render();
+}
+refresh(true);
+setInterval(() => refresh(false), 10000);
+</script>
+</body>
+</html>
